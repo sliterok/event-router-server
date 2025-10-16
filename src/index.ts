@@ -2,59 +2,54 @@
 import express, { Request, Response } from 'express';
 import http from 'node:http';
 import crypto from 'node:crypto';
-import { Engine } from 'json-rules-engine';
+import { Engine, RuleProperties } from 'json-rules-engine';
 import CIDRMatcher from 'cidr-matcher';
 import picomatch from 'picomatch';
 
-type Json = any;
+type Json = Record<string, any>;
 type EventLike = Record<string, any>;
 
-const OP_KEYS = new Set([
-    'prefix',
-    'suffix',
-    'anything-but',
-    'numeric',
-    'exists',
-    'cidr',
-    'wildcard',
-    'equals-ignore-case',
-]);
+const app = express();
+app.disable('x-powered-by');
+app.use(express.json({ limit: '1mb' }));
 
-// ---- Operators (pure funcs) ----
-const opPrefix = (fact: any, value: string) => String(fact).startsWith(value);
-const opSuffix = (fact: any, value: string) => String(fact).endsWith(value);
-const opAnythingBut = (fact: any, value: any) => {
-    if (Array.isArray(value)) return !value.includes(fact);
+// operators (array-aware)
+const any = (fact: any, f: (v: any) => boolean) => Array.isArray(fact) ? fact.some(f) : f(fact);
+const opPrefix = (fact: any, v: string) => any(fact, x => String(x).startsWith(v));
+const opSuffix = (fact: any, v: string) => any(fact, x => String(x).endsWith(v));
+const opAnythingBut = (fact: any, value: any) => any(fact, x => {
+    if (Array.isArray(value)) return !value.includes(x);
     if (value && typeof value === 'object') {
-        if ('prefix' in value) return !opPrefix(fact, (value as any).prefix);
-        if ('suffix' in value) return !opSuffix(fact, (value as any).suffix);
+        if ('prefix' in value) return !String(x).startsWith((value as any).prefix);
+        if ('suffix' in value) return !String(x).endsWith((value as any).suffix);
     }
-    return fact !== value;
-};
-const opNumeric = (fact: number, range: Record<string, number>) => {
-    if (typeof fact !== 'number') return false;
-    return Object.entries(range).every(([op, v]) =>
-        op === '>' ? fact > v :
-            op === '>=' ? fact >= v :
-                op === '<' ? fact < v :
-                    op === '<=' ? fact <= v :
-                        op === '=' ? fact === v : false
-    );
-};
-const opExists = (fact: any, expect: boolean) => (fact !== undefined) === expect;
-const opCidr = (ip: string, cidr: string | string[]) =>
-    new CIDRMatcher(Array.isArray(cidr) ? cidr : [cidr]).contains(ip);
-const opWildcard = (fact: string, pattern: string | string[]) => {
+    return x !== value;
+});
+const opNumeric = (fact: any, range: Record<string, number>) =>
+    any(fact, (x) => {
+        const n = Number(x); if (Number.isNaN(n)) return false;
+        return Object.entries(range).every(([op, v]) =>
+            op === '>' ? n > v :
+                op === '>=' ? n >= v :
+                    op === '<' ? n < v :
+                        op === '<=' ? n <= v :
+                            op === '=' ? n === v : false
+        );
+    });
+const opExists = (fact: any, expect: boolean) => (fact !== undefined) === !!expect;
+const opCidr = (fact: any, cidr: string | string[]) =>
+    any(fact, (x) => new CIDRMatcher(Array.isArray(cidr) ? cidr : [cidr]).contains(String(x)));
+const opWildcard = (fact: any, pattern: string | string[]) => {
     const arr = Array.isArray(pattern) ? pattern : [pattern];
-    return arr.some(p => picomatch.isMatch(String(fact), p));
+    return any(fact, (x) => arr.some(p => picomatch.isMatch(String(x), p)));
 };
-const opEqualsIgnoreCase = (fact: string, value: string | string[]) => {
-    const f = String(fact).toLowerCase();
+const opEqualsIgnoreCase = (fact: any, value: string | string[]) => {
     const arr = Array.isArray(value) ? value : [value];
-    return arr.some(v => f === String(v).toLowerCase());
+    return any(fact, (x) => arr.some(v => String(x).toLowerCase() === String(v).toLowerCase()));
 };
+const opEq = (fact: any, value: any) => any(fact, (x) => x === value);
 
-// ---- Engine with operators (available for future rule use) ----
+// engine factory
 function makeEngine() {
     const engine = new Engine();
     engine.addOperator('prefix', opPrefix);
@@ -65,108 +60,101 @@ function makeEngine() {
     engine.addOperator('cidr', opCidr);
     engine.addOperator('wildcard', opWildcard);
     engine.addOperator('equalsIgnoreCase', opEqualsIgnoreCase);
+    engine.addOperator('eq', opEq);
     return engine;
 }
-const engine = makeEngine();
 
-// ---- EventBridge-style matcher (subset, fast, no persistence) ----
-function matchesEvent(pattern: Json, event: Json): boolean {
-    // For every key in pattern, that subtree must match.
-    if (pattern == null || typeof pattern !== 'object' || Array.isArray(pattern)) {
-        throw new Error('pattern must be an object');
-    }
-    return Object.keys(pattern).every((k) => matchNode(pattern[k], event?.[k]));
+// pattern → json-rules-engine conditions
+type Cond = RuleProperties['conditions'];
+const OP_KEYS = new Set([
+    'prefix', 'suffix', 'anything-but', 'numeric', 'exists', 'cidr', 'wildcard', 'equals-ignore-case'
+]);
+
+function compilePattern(pattern: Json) {
+    const engine = makeEngine();
+    const conditions = buildConditions(pattern);
+    const rule: RuleProperties = { conditions, event: { type: 'match' } };
+    engine.addRule(rule);
+    return async (event: Json) => {
+        const { events } = await engine.run({ event });
+        return events.some(e => e.type === 'match');
+    };
 }
 
-function matchNode(patternNode: Json, eventValue: Json): boolean {
-    // If array => OR of clauses
-    if (Array.isArray(patternNode)) {
-        // EventBridge semantics: match if ANY clause matches the field (or any element of the field if it’s an array)
-        return patternNode.some((clause) => matchClause(clause, eventValue));
+function buildConditions(pattern: Json, prefix = ''): Cond {
+    const all: Cond[] = [];
+    for (const [k, node] of Object.entries(pattern)) {
+        const path = prefix ? `${prefix}.${k}` : k;
+        all.push(nodeToAnyCond(path, node));
     }
-
-    // If operator object (e.g., { "prefix": "x" } or { "exists": true })
-    if (isOperatorObject(patternNode)) {
-        return applyOperatorObject(patternNode, eventValue);
-    }
-
-    // If plain object (nested structure) => all subkeys must match
-    if (patternNode && typeof patternNode === 'object') {
-        if (eventValue == null || typeof eventValue !== 'object') return false;
-        return Object.keys(patternNode).every((k) => matchNode(patternNode[k], eventValue[k]));
-    }
-
-    // Primitive equality
-    if (Array.isArray(eventValue)) return eventValue.some((v) => v === patternNode);
-    return eventValue === patternNode;
+    return { all };
 }
 
-function matchClause(clause: Json, eventValue: Json): boolean {
-    if (Array.isArray(eventValue)) return eventValue.some((v) => matchClause(clause, v));
-
-    if (isOperatorObject(clause)) return applyOperatorObject(clause, eventValue);
-
-    if (clause && typeof clause === 'object') {
-        // Nested object clause (e.g., detail: [{ state: ["running"] }])
-        if (eventValue == null || typeof eventValue !== 'object') return false;
-        return Object.keys(clause).every((k) => matchNode(clause[k], eventValue[k]));
+function nodeToAnyCond(path: string, node: any): Cond {
+    if (Array.isArray(node)) {
+        return { any: node.map((c) => clauseToCond(path, c)) as any };
     }
-
-    // Primitive equality
-    return eventValue === clause;
+    return clauseToCond(path, node);
 }
 
-function isOperatorObject(x: any): boolean {
-    if (!x || typeof x !== 'object' || Array.isArray(x)) return false;
-    return Object.keys(x).some((k) => OP_KEYS.has(k));
-}
-
-function applyOperatorObject(opObj: any, fact: any): boolean {
-    // exists short-circuit: if exists=false and value is undefined => match; if true and defined => continue/true
-    if ('exists' in opObj) return opExists(fact, !!opObj['exists']);
-
-    if ('anything-but' in opObj) {
-        // can be scalar, array, or nested { prefix/suffix }
-        if (!opAnythingBut(fact, opObj['anything-but'])) return false;
+function clauseToCond(path: string, clause: any): Cond {
+    if (clause && typeof clause === 'object' && !Array.isArray(clause)) {
+        if (hasOperatorKeys(clause)) return operatorCond(path, clause);
+        // nested object: all subkeys must match
+        return buildConditions(clause, path);
     }
-    if ('prefix' in opObj && !opPrefix(fact, opObj['prefix'])) return false;
-    if ('suffix' in opObj && !opSuffix(fact, opObj['suffix'])) return false;
-    if ('numeric' in opObj && !opNumeric(Number(fact), opObj['numeric'])) return false;
-    if ('cidr' in opObj && !opCidr(String(fact), opObj['cidr'])) return false;
-    if ('wildcard' in opObj && !opWildcard(String(fact), opObj['wildcard'])) return false;
-    if ('equals-ignore-case' in opObj && !opEqualsIgnoreCase(String(fact), opObj['equals-ignore-case'])) return false;
-
-    return true;
+    return atomEq(path, clause);
 }
 
-// ---- In-memory long-poll subscribers ----
+function hasOperatorKeys(obj: any) {
+    return Object.keys(obj).some(k => OP_KEYS.has(k));
+}
+
+function atomEq(path: string, value: any): Cond {
+    return { all: [{ fact: 'event', path, operator: 'eq', value }] as any };
+}
+
+function operatorCond(path: string, obj: any): Cond {
+    const parts: any[] = [];
+    if ('exists' in obj) parts.push({ fact: 'event', path, operator: 'exists', value: !!obj['exists'] });
+    if ('anything-but' in obj) parts.push({ fact: 'event', path, operator: 'anythingBut', value: obj['anything-but'] });
+    if ('prefix' in obj) parts.push({ fact: 'event', path, operator: 'prefix', value: obj['prefix'] });
+    if ('suffix' in obj) parts.push({ fact: 'event', path, operator: 'suffix', value: obj['suffix'] });
+    if ('numeric' in obj) parts.push({ fact: 'event', path, operator: 'numeric', value: obj['numeric'] });
+    if ('cidr' in obj) parts.push({ fact: 'event', path, operator: 'cidr', value: obj['cidr'] });
+    if ('wildcard' in obj) parts.push({ fact: 'event', path, operator: 'wildcard', value: obj['wildcard'] });
+    if ('equals-ignore-case' in obj) parts.push({ fact: 'event', path, operator: 'equalsIgnoreCase', value: obj['equals-ignore-case'] });
+    return parts.length === 1 ? { all: [parts[0]] } : { all: parts };
+}
+
+// long-poll subscribers with compiled matchers
 interface Subscriber {
     id: string;
-    pattern: Json;
     res: Response;
     timer: NodeJS.Timeout;
+    match: (event: Json) => Promise<boolean>;
 }
 
 const subscribers = new Map<string, Subscriber>();
 
 function fulfill(sub: Subscriber, events: EventLike[]) {
     clearTimeout(sub.timer);
-    // Each long-poll request returns at most one batch; here we send first matching event.
     sub.res.status(200).json({ events });
     subscribers.delete(sub.id);
 }
 
-// ---- Express app ----
-const app = express();
-app.disable('x-powered-by');
-app.use(express.json({ limit: '1mb' }));
-
 app.post('/subscribe', (req: Request, res: Response) => {
     const pattern = req.body?.pattern as Json;
     const timeoutMs = Math.max(1000, Math.min(120_000, Number(req.body?.timeoutMs ?? 25_000)));
-
     if (!pattern || typeof pattern !== 'object' || Array.isArray(pattern)) {
         return res.status(400).json({ error: 'pattern (object) is required' });
+    }
+
+    let match: Subscriber['match'];
+    try {
+        match = compilePattern(pattern);
+    } catch {
+        return res.status(400).json({ error: 'invalid pattern' });
     }
 
     const id = crypto.randomUUID();
@@ -174,18 +162,16 @@ app.post('/subscribe', (req: Request, res: Response) => {
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
 
     const timer = setTimeout(() => {
-        // 204 on long-poll timeout to keep payloads small
         if (!res.headersSent) res.status(204).end();
         subscribers.delete(id);
     }, timeoutMs);
 
-    // Clean up if client disconnects
     res.on('close', () => {
         clearTimeout(timer);
         subscribers.delete(id);
     });
 
-    subscribers.set(id, { id, pattern, res, timer });
+    subscribers.set(id, { id, res, timer, match });
 });
 
 app.post('/publish', async (req: Request, res: Response) => {
@@ -193,30 +179,20 @@ app.post('/publish', async (req: Request, res: Response) => {
     if (!event || typeof event !== 'object' || Array.isArray(event)) {
         return res.status(400).json({ error: 'event (object) is required' });
     }
+    const enriched = { ...event, id: event.id ?? crypto.randomUUID(), time: event.time ?? new Date().toISOString() };
 
-    // Enrich minimally
-    const enriched = {
-        ...event,
-        id: event.id ?? crypto.randomUUID(),
-        time: event.time ?? new Date().toISOString(),
-    };
-
-    // Fan-out to all waiting subscribers whose pattern matches
     const matches: Subscriber[] = [];
     for (const sub of subscribers.values()) {
         try {
-            if (matchesEvent(sub.pattern, enriched)) matches.push(sub);
+            if (await sub.match(enriched)) matches.push(sub);
         } catch {
-            // If a subscriber sent an invalid pattern, drop it gracefully
             clearTimeout(sub.timer);
             if (!sub.res.headersSent) sub.res.status(400).json({ error: 'invalid pattern' });
             subscribers.delete(sub.id);
         }
     }
 
-    // Respond to matched subscribers (one event per response)
     for (const sub of matches) fulfill(sub, [enriched]);
-
     res.status(202).json({ delivered: matches.length, waiting: subscribers.size });
 });
 
