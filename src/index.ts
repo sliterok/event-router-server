@@ -1,6 +1,4 @@
-// app.ts
-import express, { Request, Response } from 'express';
-import http from 'node:http';
+import net from 'node:net';
 import crypto from 'node:crypto';
 import { Engine, RuleProperties } from 'json-rules-engine';
 import CIDRMatcher from 'cidr-matcher';
@@ -9,11 +7,44 @@ import picomatch from 'picomatch';
 type Json = Record<string, any>;
 type EventLike = Record<string, any>;
 
-const app = express();
-app.disable('x-powered-by');
-app.use(express.json({ limit: '1mb' }));
+type C2S =
+    | { op: 'subscribe'; subId: string; pattern: Json }
+    | { op: 'unsubscribe'; subId: string }
+    | { op: 'publish'; reqId: number; event: EventLike }
+    | { op: 'ping' };
 
-// operators (array-aware)
+type S2C =
+    | { op: 'subscribed'; subId: string }
+    | { op: 'unsubscribed'; subId: string }
+    | { op: 'event'; subId: string; event: EventLike }
+    | { op: 'ack'; reqId: number; delivered: number }
+    | { op: 'error'; message: string; ref?: string }
+    | { op: 'pong' };
+
+const encode = (obj: S2C) => {
+    const body = Buffer.from(JSON.stringify(obj), 'utf8');
+    const buf = Buffer.allocUnsafe(4 + body.length);
+    buf.writeUInt32BE(body.length, 0);
+    body.copy(buf, 4);
+    return buf;
+};
+class Decoder {
+    private buf = Buffer.alloc(0);
+    push(chunk: Buffer): C2S[] {
+        this.buf = Buffer.concat([this.buf, chunk]);
+        const out: C2S[] = [];
+        while (this.buf.length >= 4) {
+            const len = this.buf.readUInt32BE(0);
+            if (this.buf.length < 4 + len) break;
+            const json = this.buf.subarray(4, 4 + len).toString('utf8');
+            out.push(JSON.parse(json));
+            this.buf = this.buf.subarray(4 + len);
+        }
+        return out;
+    }
+}
+
+/** -------- EventBridge-ish operators (array-aware) -------- */
 const any = (fact: any, f: (v: any) => boolean) => Array.isArray(fact) ? fact.some(f) : f(fact);
 const opPrefix = (fact: any, v: string) => any(fact, x => String(x).startsWith(v));
 const opSuffix = (fact: any, v: string) => any(fact, x => String(x).endsWith(v));
@@ -49,7 +80,6 @@ const opEqualsIgnoreCase = (fact: any, value: string | string[]) => {
 };
 const opEq = (fact: any, value: any) => any(fact, (x) => x === value);
 
-// engine factory
 function makeEngine() {
     const engine = new Engine();
     engine.addOperator('prefix', opPrefix);
@@ -64,7 +94,6 @@ function makeEngine() {
     return engine;
 }
 
-// pattern → json-rules-engine conditions
 type Cond = RuleProperties['conditions'];
 const OP_KEYS = new Set([
     'prefix', 'suffix', 'anything-but', 'numeric', 'exists', 'cidr', 'wildcard', 'equals-ignore-case'
@@ -80,7 +109,6 @@ function compilePattern(pattern: Json) {
         return events.some(e => e.type === 'match');
     };
 }
-
 function buildConditions(pattern: Json, prefix = ''): Cond {
     const all: Cond[] = [];
     for (const [k, node] of Object.entries(pattern)) {
@@ -89,31 +117,21 @@ function buildConditions(pattern: Json, prefix = ''): Cond {
     }
     return { all };
 }
-
 function nodeToAnyCond(path: string, node: any): Cond {
-    if (Array.isArray(node)) {
-        return { any: node.map((c) => clauseToCond(path, c)) as any };
-    }
+    if (Array.isArray(node)) return { any: node.map((c) => clauseToCond(path, c)) as any };
     return clauseToCond(path, node);
 }
-
 function clauseToCond(path: string, clause: any): Cond {
     if (clause && typeof clause === 'object' && !Array.isArray(clause)) {
         if (hasOperatorKeys(clause)) return operatorCond(path, clause);
-        // nested object: all subkeys must match
         return buildConditions(clause, path);
     }
     return atomEq(path, clause);
 }
-
-function hasOperatorKeys(obj: any) {
-    return Object.keys(obj).some(k => OP_KEYS.has(k));
-}
-
+function hasOperatorKeys(obj: any) { return Object.keys(obj).some(k => OP_KEYS.has(k)); }
 function atomEq(path: string, value: any): Cond {
     return { all: [{ fact: 'event', path, operator: 'eq', value }] as any };
 }
-
 function operatorCond(path: string, obj: any): Cond {
     const parts: any[] = [];
     if ('exists' in obj) parts.push({ fact: 'event', path, operator: 'exists', value: !!obj['exists'] });
@@ -127,76 +145,96 @@ function operatorCond(path: string, obj: any): Cond {
     return parts.length === 1 ? { all: [parts[0]] } : { all: parts };
 }
 
-// long-poll subscribers with compiled matchers
-interface Subscriber {
-    id: string;
-    res: Response;
-    timer: NodeJS.Timeout;
+/** -------- TCP server -------- */
+interface Subscription {
+    subId: string;
     match: (event: Json) => Promise<boolean>;
 }
-
-const subscribers = new Map<string, Subscriber>();
-
-function fulfill(sub: Subscriber, events: EventLike[]) {
-    clearTimeout(sub.timer);
-    sub.res.status(200).json({ events });
-    subscribers.delete(sub.id);
+interface Conn {
+    sock: net.Socket;
+    decoder: Decoder;
+    subs: Map<string, Subscription>;
+    send: (m: S2C) => Promise<void>;
 }
+const conns = new Set<Conn>();
 
-app.post('/subscribe', (req: Request, res: Response) => {
-    const pattern = req.body?.pattern as Json;
-    const timeoutMs = Math.max(1000, Math.min(120_000, Number(req.body?.timeoutMs ?? 25_000)));
-    if (!pattern || typeof pattern !== 'object' || Array.isArray(pattern)) {
-        return res.status(400).json({ error: 'pattern (object) is required' });
-    }
+const server = net.createServer((sock) => {
+    sock.setNoDelay(true);
+    const decoder = new Decoder();
+    const conn: Conn = {
+        sock,
+        decoder,
+        subs: new Map(),
+        send: async (m) => {
+            const ok = sock.write(encode(m));
+            if (!ok) await new Promise<void>(r => sock.once('drain', r));
+        }
+    };
+    conns.add(conn);
 
-    let match: Subscriber['match'];
-    try {
-        match = compilePattern(pattern);
-    } catch {
-        return res.status(400).json({ error: 'invalid pattern' });
-    }
-
-    const id = crypto.randomUUID();
-    res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('Content-Type', 'application/json; charset=utf-8');
-
-    const timer = setTimeout(() => {
-        if (!res.headersSent) res.status(204).end();
-        subscribers.delete(id);
-    }, timeoutMs);
-
-    res.on('close', () => {
-        clearTimeout(timer);
-        subscribers.delete(id);
+    sock.on('data', async (chunk) => {
+        try {
+            for (const msg of decoder.push(chunk)) await handle(conn, msg);
+        } catch (e: any) {
+            await conn.send({ op: 'error', message: e?.message ?? 'bad message' });
+        }
     });
-
-    subscribers.set(id, { id, res, timer, match });
+    sock.on('error', () => { });
+    sock.on('close', () => {
+        conn.subs.clear();
+        conns.delete(conn);
+    });
 });
 
-app.post('/publish', async (req: Request, res: Response) => {
-    const event: EventLike = req.body;
-    if (!event || typeof event !== 'object' || Array.isArray(event)) {
-        return res.status(400).json({ error: 'event (object) is required' });
-    }
-    const enriched = { ...event, id: event.id ?? crypto.randomUUID(), time: event.time ?? new Date().toISOString() };
-
-    const matches: Subscriber[] = [];
-    for (const sub of subscribers.values()) {
-        try {
-            if (await sub.match(enriched)) matches.push(sub);
-        } catch {
-            clearTimeout(sub.timer);
-            if (!sub.res.headersSent) sub.res.status(400).json({ error: 'invalid pattern' });
-            subscribers.delete(sub.id);
+async function handle(conn: Conn, m: C2S) {
+    switch (m.op) {
+        case 'ping': return conn.send({ op: 'pong' });
+        case 'unsubscribe': {
+            if (conn.subs.delete(m.subId)) await conn.send({ op: 'unsubscribed', subId: m.subId });
+            return;
+        }
+        case 'subscribe': {
+            if (!m.subId || typeof m.subId !== 'string') return conn.send({ op: 'error', message: 'subId required', ref: 'subscribe' });
+            if (!m.pattern || typeof m.pattern !== 'object' || Array.isArray(m.pattern)) {
+                return conn.send({ op: 'error', message: 'pattern object required', ref: 'subscribe' });
+            }
+            let match: Subscription['match'];
+            try { match = compilePattern(m.pattern); }
+            catch { return conn.send({ op: 'error', message: 'invalid pattern', ref: 'subscribe' }); }
+            conn.subs.set(m.subId, { subId: m.subId, match });
+            return conn.send({ op: 'subscribed', subId: m.subId });
+        }
+        case 'publish': {
+            const ev = normalizeEvent(m.event);
+            let delivered = 0;
+            for (const c of conns) {
+                for (const sub of c.subs.values()) {
+                    try {
+                        if (await sub.match(ev)) {
+                            delivered++;
+                            await c.send({ op: 'event', subId: sub.subId, event: ev });
+                        }
+                    } catch { }
+                }
+            }
+            return conn.send({ op: 'ack', reqId: m.reqId, delivered });
         }
     }
+}
 
-    for (const sub of matches) fulfill(sub, [enriched]);
-    res.status(202).json({ delivered: matches.length, waiting: subscribers.size });
+function normalizeEvent(event: EventLike): EventLike {
+    if (!event || typeof event !== 'object' || Array.isArray(event)) {
+        throw new Error('event object required');
+    }
+    return {
+        ...event,
+        id: event.id ?? crypto.randomUUID(),
+        time: event.time ?? new Date().toISOString(),
+    };
+}
+
+const PORT = Number(process.env.PORT ?? 4040);
+const HOST = process.env.HOST ?? '127.0.0.1';
+server.listen(PORT, HOST, () => {
+    console.log(`tcp-bus up on ${HOST}:${PORT}`);
 });
-
-if (import.meta.env.PROD)
-    app.listen(3000);
-
-export const viteNodeApp = app;
